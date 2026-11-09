@@ -16,6 +16,10 @@ The DSView software is in a usable state and has official tarball releases. Howe
 - [kickstarter.com](https://www.kickstarter.com/projects/dreamsourcelab/dslogic-multifunction-instruments-for-everyone)
 - [sigrok.org](https://sigrok.org)
 
+# Command-line acquisition
+
+DSView also includes `dsview-cli`, a non-GUI entry point for device enumeration and timed logic capture with VCD/CSV/SRZIP and raw-log export. See [tools/dsview-cli/README.md](tools/dsview-cli/README.md) for build instructions and examples.
+
 # Copyright and license
 
 DSView software is licensed under the terms of the GNU General Public License

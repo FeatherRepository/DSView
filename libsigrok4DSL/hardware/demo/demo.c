@@ -1494,6 +1494,9 @@ static int receive_data_logic(int fd, int revents, const struct sr_dev_inst *sdi
         logic.format = LA_CROSS_DATA;
         logic.index = 0;
         logic.order = 0;
+        logic.unitsize = (uint16_t)((chan_num + 7) / 8);
+        logic.data_error = 0;
+        logic.error_pattern = 0;
         logic.length = chan_num * vdev->packet_len;
 
         if(!vdev->is_loop)
@@ -1826,6 +1829,9 @@ static int receive_data_logic_decoder(int fd, int revents, const struct sr_dev_i
         logic.format = LA_CROSS_DATA;
         logic.index = 0;
         logic.order = 0;
+        logic.unitsize = (uint16_t)((chan_num + 7) / 8);
+        logic.data_error = 0;
+        logic.error_pattern = 0;
         logic.length = pack_buffer->post_len;
         logic.data = pack_buffer->post_buf;
 
