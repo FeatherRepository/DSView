@@ -1223,6 +1223,14 @@ struct DSL_context {
 	unsigned int num_transfers;
 	struct libusb_transfer **transfers;
 	int *usbfd;
+	/*
+	 * TRUE when the libusb backend of this platform cannot provide poll
+	 * descriptors (the Windows backend always returns NULL from
+	 * libusb_get_pollfds()). In that case a single "dummy" source with
+	 * fd == -1 is registered and the session freewheels over it, instead
+	 * of polling a real file descriptor.
+	 */
+	gboolean dummy_source;
 
     int pipe_fds[2];
     GIOChannel *channel;

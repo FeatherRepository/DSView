@@ -1272,12 +1272,13 @@ static int dev_open(struct sr_dev_inst *sdi)
 
     devc = sdi->priv;
 
-    if ((ret = dsl_dev_open(di, sdi, &fpga_done)) == SR_OK) {        
+    if ((ret = dsl_dev_open(di, sdi, &fpga_done)) == SR_OK) {
         if (devc->profile->dev_caps.feature_caps & CAPS_FEATURE_MAX25_VTH)
             ret = dsl_wr_reg(sdi, VTH_ADDR, (uint8_t)(devc->vth/3.3*(1.0/2.0)*255));
         else
             ret = dsl_wr_reg(sdi, VTH_ADDR, (uint8_t)(devc->vth/3.3*(1.5/2.5)*255));
-        
+
+
         if (ret != SR_OK){
             sr_err("%s:%d, Failed to call dsl_wr_reg()!",
                         __func__, __LINE__);
@@ -1315,11 +1316,27 @@ static int cleanup(void)
 static void remove_sources(struct DSL_context *devc)
 {
     int i;
+
+    if (!devc->usbfd)
+        return;
+
     sr_info("%s: remove fds from polling", __func__);
-    /* Remove fds from polling. */
-    for (i = 0; devc->usbfd[i] != -1; i++)
-        sr_source_remove(devc->usbfd[i]);
+    if (devc->dummy_source) {
+        /*
+         * The dummy source was registered with fd == -1, so the fd based
+         * loop below would stop at the -1 terminator and never remove it.
+         * Leaving it registered would keep the session freewheeling.
+         */
+        sr_source_remove(-1);
+        devc->dummy_source = FALSE;
+    }
+    else {
+        /* Remove fds from polling. */
+        for (i = 0; devc->usbfd[i] != -1; i++)
+            sr_source_remove(devc->usbfd[i]);
+    }
     g_free(devc->usbfd);
+    devc->usbfd = NULL;
 }
 
 static void report_overflow(struct DSL_context *devc)
@@ -1352,6 +1369,14 @@ static int receive_data(int fd, int revents, const struct sr_dev_inst *sdi)
     usb = sdi->conn;
 
     tv.tv_sec = tv.tv_usec = 0;
+    if (devc->dummy_source) {
+        /*
+         * Freewheel mode: there is no file descriptor to block on, so use a
+         * short timeout to keep the USB event pump responsive without
+         * spinning the CPU at 100%.
+         */
+        tv.tv_usec = 10000;
+    }
     libusb_handle_events_timeout_completed(drvc->sr_ctx->libusb_ctx, &tv, &completed);
 
     if (devc->trf_completed)
@@ -1487,20 +1512,53 @@ static int dev_acquisition_start(struct sr_dev_inst *sdi, void *cb_data)
 
     /* setup callback function for data transfer */
     lupfd = libusb_get_pollfds(drvc->sr_ctx->libusb_ctx);
-    for (i = 0; lupfd[i]; i++);
-
-    if (!(devc->usbfd = g_try_malloc0(sizeof(struct libusb_pollfd) * (i + 1)))){
-        sr_err("%s,ERROR:failed to alloc memory.", __func__);
-    	return SR_ERR;
+    devc->dummy_source = FALSE;
+    if (lupfd == NULL) {
+        /*
+         * The Windows libusb backend does not implement libusb_get_pollfds();
+         * it always returns NULL. Register a single "dummy" source with
+         * fd == -1 instead: sr_session_run() then freewheels over
+         * receive_data(), which pumps the libusb events itself through
+         * libusb_handle_events_timeout_completed().
+         */
+        sr_warn("%s: libusb_get_pollfds() is not supported on this platform, "
+                "using a freewheel source instead.", __func__);
+        if (!(devc->usbfd = g_try_malloc0(sizeof(int) * 2))) {
+            sr_err("%s,ERROR:failed to alloc memory.", __func__);
+            return SR_ERR;
+        }
+        devc->usbfd[0] = -1;
+        devc->usbfd[1] = -1;
+        devc->dummy_source = TRUE;
+        if (sr_source_add(-1, 0, dsl_get_timeout(sdi), receive_data, sdi) != SR_OK) {
+            sr_err("%s: failed to register the freewheel source.", __func__);
+            g_free(devc->usbfd);
+            devc->usbfd = NULL;
+            devc->dummy_source = FALSE;
+            return SR_ERR;
+        }
     }
+    else {
+        /*
+         * libusb terminates the pollfd array with an entry whose fd is -1, not
+         * with a NULL pointer. Stopping on the pointer alone runs past the end of
+         * the array and crashes.
+         */
+        for (i = 0; lupfd[i] != NULL && lupfd[i]->fd != -1; i++);
 
-    for (i = 0; lupfd[i]; i++) {
-        sr_source_add(lupfd[i]->fd, lupfd[i]->events,
-                  dsl_get_timeout(sdi), receive_data, sdi);
-        devc->usbfd[i] = lupfd[i]->fd;
+        if (!(devc->usbfd = g_try_malloc0(sizeof(struct libusb_pollfd) * (i + 1)))){
+            sr_err("%s,ERROR:failed to alloc memory.", __func__);
+            return SR_ERR;
+        }
+
+        for (i = 0; lupfd[i] != NULL && lupfd[i]->fd != -1; i++) {
+            sr_source_add(lupfd[i]->fd, lupfd[i]->events,
+                      dsl_get_timeout(sdi), receive_data, sdi);
+            devc->usbfd[i] = lupfd[i]->fd;
+        }
+        devc->usbfd[i] = -1;
+        g_free(lupfd);
     }
-    devc->usbfd[i] = -1;
-    g_free(lupfd);
 
     wr_cmd.header.dest = DSL_CTL_START;
     wr_cmd.header.size = 0;

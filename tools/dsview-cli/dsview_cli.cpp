@@ -59,10 +59,13 @@ struct Options {
     std::string serial;
     std::string output;
     std::string log_output;
+    std::string raw_output;
     std::string resource_dir;
     std::vector<int> channels;
+    std::vector<std::string> channel_names;
     uint64_t samplerate = 0;
     double duration = 10.0;
+    double threshold = 0.0;
     bool demo = false;
 };
 
@@ -70,14 +73,20 @@ struct CaptureContext {
     const sr_output *output = NULL;
     FILE *output_file = NULL;
     FILE *log_file = NULL;
+    FILE *raw_file = NULL;
     uint64_t packets = 0;
     uint64_t logic_packets = 0;
     uint64_t logic_bytes = 0;
     uint64_t samples = 0;
+    uint64_t raw_bytes = 0;
     bool lib_initialized = false;
     bool collecting = false;
+    unsigned int logic_channels = 0;
+    unsigned int packed_unitsize = 0;
     std::string output_path;
     std::string log_path;
+    std::string raw_path;
+    std::vector<uint8_t> repack_buf;
 };
 
 CaptureContext *g_capture = NULL;
@@ -143,8 +152,11 @@ void usage(const char *program)
         << "  --samplerate <Hz>      Sample rate; default 100000000 (1000000 in demo)\n"
         << "  --duration <seconds>   Capture duration, default 10\n"
         << "  --channels <list>      Comma-separated logic channel indices\n"
+        << "  --channel-names <list> Comma-separated names for the enabled channels\n"
+        << "  --threshold <volts>     Input threshold in volts (device default 1.0)\n"
         << "  --output <file>        Output .vcd, .csv or .srzip (required)\n"
         << "  --log-output <file>    Optional packet/raw-hex log\n"
+        << "  --raw-output <file>    Optional raw logic sample stream\n"
         << "  --resource-dir <dir>   Firmware/resource directory\n\n"
         << "Examples:\n"
         << "  " << program << " list --demo\n"
@@ -196,6 +208,23 @@ bool parse_channels(const std::string &text, std::vector<int> &channels)
     return !channels.empty();
 }
 
+bool parse_names(const std::string &text, std::vector<std::string> &names)
+{
+    size_t begin = 0;
+    while (begin <= text.size()) {
+        size_t end = text.find(',', begin);
+        std::string part = text.substr(begin, end == std::string::npos ?
+                                      std::string::npos : end - begin);
+        if (part.empty())
+            return false;
+        names.push_back(part);
+        if (end == std::string::npos)
+            break;
+        begin = end + 1;
+    }
+    return !names.empty();
+}
+
 bool parse_args(int argc, char **argv, Options &options, std::string &error)
 {
     if (argc < 2) {
@@ -220,6 +249,8 @@ bool parse_args(int argc, char **argv, Options &options, std::string &error)
             options.output = argv[++i];
         } else if (arg == "--log-output" && i + 1 < argc) {
             options.log_output = argv[++i];
+        } else if (arg == "--raw-output" && i + 1 < argc) {
+            options.raw_output = argv[++i];
         } else if (arg == "--resource-dir" && i + 1 < argc) {
             options.resource_dir = argv[++i];
         } else if (arg == "--samplerate" && i + 1 < argc) {
@@ -235,6 +266,17 @@ bool parse_args(int argc, char **argv, Options &options, std::string &error)
         } else if (arg == "--channels" && i + 1 < argc) {
             if (!parse_channels(argv[++i], options.channels)) {
                 error = "--channels expects comma-separated channel indices";
+                return false;
+            }
+        } else if (arg == "--channel-names" && i + 1 < argc) {
+            if (!parse_names(argv[++i], options.channel_names)) {
+                error = "--channel-names expects comma-separated names";
+                return false;
+            }
+        } else if (arg == "--threshold" && i + 1 < argc) {
+            if (!parse_double(argv[++i], options.threshold) ||
+                options.threshold > 5.0) {
+                error = "--threshold must be a positive voltage up to 5.0";
                 return false;
             }
         } else {
@@ -320,6 +362,76 @@ std::string packet_type_name(uint16_t type)
     }
 }
 
+/*
+ * The DSLogic hardware delivers logic samples as byte planes: the stream is
+ * a sequence of frames and every frame holds one 8 byte block per enabled
+ * channel. Each block carries 64 consecutive samples of that channel, least
+ * significant bit first.
+ *
+ * The output modules of this library expect the "packed per sample" layout
+ * instead: every sample occupies unitsize bytes and the bit of channel c sits
+ * in byte c/8, bit c%8 of that sample. This function converts the hardware
+ * layout into the packed layout.
+ */
+bool repack_cross_to_packed(const uint8_t *src, uint64_t length,
+                            unsigned int channels, unsigned int unitsize,
+                            std::vector<uint8_t> &out)
+{
+    if (getenv("DSVIEW_CLI_DEBUG_CHANNELS")) {
+        std::fprintf(stderr, "[dbg] repack enter src=%p len=%llu ch=%u us=%u\n",
+                     (const void *)src, (unsigned long long)length,
+                     channels, unitsize);
+    }
+    if (!src || channels == 0 || unitsize == 0)
+        return false;
+    const uint64_t frame_bytes = (uint64_t)channels * 8ULL;
+    if (frame_bytes == 0)
+        return false;
+
+    const uint64_t frames = length / frame_bytes;
+    if (frames == 0)
+        return false;
+
+    const uint64_t samples = frames * 64ULL;
+    out.assign((size_t)(samples * unitsize), 0);
+
+    if (unitsize == 1) {
+        /* Up to 8 channels: one byte per sample, one bit per channel. */
+        for (uint64_t f = 0; f < frames; ++f) {
+            const uint8_t *frame = src + f * frame_bytes;
+            uint64_t words[8];
+            for (unsigned int c = 0; c < channels; ++c) {
+                uint64_t value = 0;
+                for (unsigned int b = 0; b < 8; ++b)
+                    value |= (uint64_t)frame[c * 8 + b] << (8 * b);
+                words[c] = value;
+            }
+            uint8_t *dst = out.data() + f * 64ULL;
+            for (unsigned int j = 0; j < 64; ++j) {
+                uint8_t value = 0;
+                for (unsigned int c = 0; c < channels; ++c)
+                    value |= (uint8_t)(((words[c] >> j) & 1ULL) << c);
+                dst[j] = value;
+            }
+        }
+        return true;
+    }
+
+    for (uint64_t f = 0; f < frames; ++f) {
+        const uint8_t *frame = src + f * frame_bytes;
+        for (unsigned int c = 0; c < channels; ++c) {
+            const uint8_t *block = frame + c * 8;
+            for (unsigned int j = 0; j < 64; ++j) {
+                if (!((block[j >> 3] >> (j & 7)) & 1))
+                    continue;
+                const uint64_t s = f * 64ULL + j;
+                out[(size_t)(s * unitsize + (c >> 3))] |= (uint8_t)(1u << (c & 7));
+            }
+        }
+    }
+    return true;
+}
+
 void receive_packet(const sr_dev_inst *, const sr_datafeed_packet *packet)
 {
     if (!g_capture || !packet)
@@ -328,44 +440,88 @@ void receive_packet(const sr_dev_inst *, const sr_datafeed_packet *packet)
     CaptureContext &ctx = *g_capture;
     ++ctx.packets;
 
+    sr_datafeed_packet local = *packet;
+    sr_datafeed_logic packed;
+    const sr_datafeed_logic *logic = NULL;
+
+    if (packet->type == SR_DF_LOGIC && packet->payload) {
+        logic = static_cast<const sr_datafeed_logic *>(packet->payload);
+        if (ctx.raw_file && logic->data && logic->length) {
+            std::fwrite(logic->data, 1, (size_t)logic->length, ctx.raw_file);
+            ctx.raw_bytes += logic->length;
+        }
+        /*
+         * A unitsize of 0 marks the byte plane layout of the hardware
+         * driver; it has to be re-packed before the output modules can
+         * consume it.
+         */
+        if (logic->format == LA_CROSS_DATA && logic->unitsize == 0 &&
+            ctx.packed_unitsize > 0) {
+            bool ok = false;
+            try {
+                ok = repack_cross_to_packed(static_cast<const uint8_t *>(logic->data),
+                                            logic->length, ctx.logic_channels,
+                                            ctx.packed_unitsize, ctx.repack_buf);
+            } catch (const std::exception &e) {
+                std::fprintf(stderr, "[dbg] repack threw: %s\n", e.what());
+            }
+            if (ok) {
+                packed = *logic;
+                packed.data = ctx.repack_buf.data();
+                packed.length = ctx.repack_buf.size();
+                packed.unitsize = (uint16_t)ctx.packed_unitsize;
+                local.payload = &packed;
+                logic = &packed;
+            }
+            if (getenv("DSVIEW_CLI_DEBUG_CHANNELS")) {
+                std::fprintf(stderr, "[dbg] repack ok=%d packed_len=%llu packed_us=%u\n",
+                             ok ? 1 : 0, (unsigned long long)ctx.repack_buf.size(),
+                             (unsigned)ctx.packed_unitsize);
+            }
+        }
+    }
+
     if (ctx.log_file) {
         std::fprintf(ctx.log_file, "packet=%llu type=%s",
                      static_cast<unsigned long long>(ctx.packets),
                      packet_type_name(packet->type).c_str());
-        if (packet->type == SR_DF_LOGIC && packet->payload) {
-            const sr_datafeed_logic *logic =
-                static_cast<const sr_datafeed_logic *>(packet->payload);
+        if (local.type == SR_DF_LOGIC && logic) {
+            const sr_datafeed_logic *lp = static_cast<const sr_datafeed_logic *>(local.payload);
             std::fprintf(ctx.log_file,
-                         " index=%u order=%u unitsize=%u length=%llu data_error=%u\n",
-                         static_cast<unsigned>(logic->index),
-                         static_cast<unsigned>(logic->order),
-                         static_cast<unsigned>(logic->unitsize),
-                         static_cast<unsigned long long>(logic->length),
-                         static_cast<unsigned>(logic->data_error));
-            if (logic->data && logic->length) {
-                const uint8_t *data = static_cast<const uint8_t *>(logic->data);
-                for (uint64_t i = 0; i < logic->length; ++i)
+                         " index=%u order=%u format=%d unitsize=%u length=%llu data_error=%u",
+                         static_cast<unsigned>(lp->index),
+                         static_cast<unsigned>(lp->order),
+                         lp->format,
+                         static_cast<unsigned>(lp->unitsize),
+                         static_cast<unsigned long long>(lp->length),
+                         static_cast<unsigned>(lp->data_error));
+            if (lp->data && lp->length) {
+                const uint8_t *data = static_cast<const uint8_t *>(lp->data);
+                uint64_t dumped = lp->length < 512 ? lp->length : 512;
+                std::fprintf(ctx.log_file, " hex=%llu", static_cast<unsigned long long>(dumped));
+                for (uint64_t i = 0; i < dumped; ++i)
                     std::fprintf(ctx.log_file, "%02X", data[i]);
-                std::fputc('\n', ctx.log_file);
+                if (dumped < lp->length)
+                    std::fprintf(ctx.log_file, "...");
             }
         } else {
-            std::fputc('\n', ctx.log_file);
+            std::fprintf(ctx.log_file, " payload=%p", packet->payload);
         }
+        std::fputc('\n', ctx.log_file);
         std::fflush(ctx.log_file);
     }
 
-    if (packet->type == SR_DF_LOGIC && packet->payload) {
-        const sr_datafeed_logic *logic =
-            static_cast<const sr_datafeed_logic *>(packet->payload);
+    if (local.type == SR_DF_LOGIC && local.payload) {
+        const sr_datafeed_logic *lp = static_cast<const sr_datafeed_logic *>(local.payload);
         ++ctx.logic_packets;
-        ctx.logic_bytes += logic->length;
-        if (logic->unitsize)
-            ctx.samples += logic->length / logic->unitsize;
+        ctx.logic_bytes += lp->length;
+        if (lp->unitsize)
+            ctx.samples += lp->length / lp->unitsize;
     }
 
     if (ctx.output) {
         GString *out = NULL;
-        int result = sr_output_send(ctx.output, packet, &out);
+        int result = sr_output_send(ctx.output, &local, &out);
         if (result != SR_OK)
             return;
         if (out && ctx.output_file) {
@@ -409,6 +565,10 @@ void cleanup_capture(CaptureContext &ctx)
     if (ctx.log_file) {
         std::fclose(ctx.log_file);
         ctx.log_file = NULL;
+    }
+    if (ctx.raw_file) {
+        std::fclose(ctx.raw_file);
+        ctx.raw_file = NULL;
     }
     if (ctx.lib_initialized) {
         ds_set_datafeed_callback(NULL);
@@ -550,6 +710,35 @@ int run_capture(const Options &options)
             ds_enable_device_channel_index(channel, TRUE);
     }
 
+    /* Name the enabled channels; the names end up in the output header. */
+    if (!options.channel_names.empty()) {
+        std::vector<int> enabled;
+        const GSList *channels = ds_get_actived_device_channels();
+        for (const GSList *l = channels; l; l = l->next) {
+            const sr_channel *channel = static_cast<const sr_channel *>(l->data);
+            if (channel->type == SR_CHANNEL_LOGIC && channel->enabled)
+                enabled.push_back(channel->index);
+        }
+        for (size_t i = 0; i < enabled.size() && i < options.channel_names.size(); ++i)
+            ds_set_device_channel_name(enabled[i], options.channel_names[i].c_str());
+    }
+
+    /* Count the enabled logic channels; they define the packing layout. */
+    {
+        const GSList *channels = ds_get_actived_device_channels();
+        for (const GSList *l = channels; l; l = l->next) {
+            const sr_channel *channel = static_cast<const sr_channel *>(l->data);
+            if (channel->type == SR_CHANNEL_LOGIC && channel->enabled)
+                ctx.logic_channels++;
+        }
+    }
+    ctx.packed_unitsize = (ctx.logic_channels + 7) / 8;
+
+    if (getenv("DSVIEW_CLI_DEBUG_CHANNELS")) {
+        std::fprintf(stderr, "[dbg] logic channels=%u packed_unitsize=%u\n",
+                     ctx.logic_channels, ctx.packed_unitsize);
+    }
+
     const uint64_t samplerate = options.samplerate ? options.samplerate :
                                 (options.demo ? 1000000ULL : 100000000ULL);
     GVariant *value = g_variant_new_uint64(samplerate);
@@ -557,6 +746,15 @@ int run_capture(const Options &options)
     if (result != SR_OK) {
         cleanup_capture(ctx);
         return fail(ctx, "failed to set samplerate: " + std::to_string(result));
+    }
+
+    if (options.threshold > 0.0) {
+        GVariant *vth = g_variant_new_double(options.threshold);
+        result = ds_set_actived_device_config(NULL, NULL, SR_CONF_VTH, vth);
+        if (result != SR_OK) {
+            cleanup_capture(ctx);
+            return fail(ctx, "failed to set threshold: " + std::to_string(result));
+        }
     }
 
     const uint64_t limit_samples = static_cast<uint64_t>(options.duration * samplerate);
@@ -572,7 +770,8 @@ int run_capture(const Options &options)
     }
 
     if (!make_parent_directories(options.output) ||
-        (!options.log_output.empty() && !make_parent_directories(options.log_output))) {
+        (!options.log_output.empty() && !make_parent_directories(options.log_output)) ||
+        (!options.raw_output.empty() && !make_parent_directories(options.raw_output))) {
         cleanup_capture(ctx);
         return fail(ctx, "failed to create output directories");
     }
@@ -609,6 +808,13 @@ int run_capture(const Options &options)
         if (!ctx.log_file) {
             cleanup_capture(ctx);
             return fail(ctx, "failed to open log file: " + options.log_output);
+        }
+    }
+    if (!options.raw_output.empty()) {
+        ctx.raw_file = std::fopen(options.raw_output.c_str(), "wb");
+        if (!ctx.raw_file) {
+            cleanup_capture(ctx);
+            return fail(ctx, "failed to open raw file: " + options.raw_output);
         }
     }
 
@@ -675,6 +881,10 @@ int run_capture(const Options &options)
     if (!options.log_output.empty())
         json << ",\"log_output\":\"" << json_escape(options.log_output)
              << "\",\"log_bytes\":" << log_bytes;
+    if (!options.raw_output.empty())
+        json << ",\"raw_output\":\"" << json_escape(options.raw_output)
+             << "\",\"raw_bytes\":" << ctx.raw_bytes;
+    json << ",\"channels\":" << ctx.logic_channels;
     json << ",\"interrupted\":" << (g_stop_requested.load() ? "true" : "false") << "}\n";
     std::cout << json.str();
     return 0;

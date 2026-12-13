@@ -2347,7 +2347,18 @@ static void receive_transfer(struct libusb_transfer *transfer)
             cur_sample_count = transfer->actual_length * 8 / dsl_en_ch_num(sdi) ;
             logic.length = transfer->actual_length;
             logic.format = LA_CROSS_DATA;
+            /*
+             * The hardware delivers the samples as byte planes: every frame
+             * holds one 8 byte block per enabled channel and each block
+             * carries 64 consecutive samples of that channel (LSB first).
+             * There is no fixed per sample unit in that layout, so unitsize
+             * stays 0 and the consumers de-interleave the stream themselves.
+             */
+            logic.index = 0;
+            logic.order = 0;
+            logic.unitsize = 0;
             logic.data_error = 0;
+            logic.error_pattern = 0;
             logic.data = cur_buf;
         }
         else if (sdi->mode == DSO) {

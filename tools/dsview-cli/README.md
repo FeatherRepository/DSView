@@ -56,12 +56,30 @@ tools\dsview-cli\dsview-cli.cmd capture --serial DSLogic --samplerate 100000000 
 --samplerate <Hz>       采样率；真实设备默认 100 MHz，Demo 默认 1 MHz
 --duration <seconds>    采集时长，默认 10 秒
 --channels <list>       逻辑通道索引，逗号分隔；默认启用全部逻辑通道
+--channel-names <list>  为已启用通道命名，逗号分隔；名字会写进 VCD/CSV 头
+--threshold <volts>     输入阈值电压，默认使用设备默认值 1.0 V
 --output <file>         .vcd、.csv 或 .srzip 输出，必选
---log-output <file>     可选逐包元数据与原始 HEX 日志
+--log-output <file>     可选逐包元数据与原始 HEX 日志（每个包最多 512 字节 HEX）
+--raw-output <file>     可选原始采样流（未重排）
 --resource-dir <dir>    覆盖固件资源目录
 ```
 
 没有 `--serial` 且没有 `--demo` 时，仅在恰好一台非 Demo 设备时自动选择；多台设备必须指定名称。
+
+## 真实设备采样格式
+
+DSLogic 硬件把逻辑采样按“字节平面”送出：一串帧，每帧为每个已启用通道各占 8 字节，
+每个 8 字节块是该通道连续 64 个样本（低位在前）。驱动把 `unitsize` 置 0 来标记这种布局，
+CLI 在送给输出模块之前会把它重排成“每样本打包”布局（每个样本占 `ceil(通道数/8)` 字节，
+通道 c 的位在第 `c/8` 字节的第 `c%8` 位），因此 VCD/CSV 的波形是正确的。
+
+`--raw-output` 落盘的是**未重排**的原始流，分析脚本需要按上面的字节平面规则解交织。
+
+## Windows 上的 libusb 轮询
+
+Windows 版 libusb 不提供 poll 描述符，`libusb_get_pollfds()` 恒返回 NULL。
+`dslogic.c` 会退回到 libsigrok 自带的“dummy source”机制：注册一个 `fd == -1` 的源，
+`sr_session_run()` 进入 freewheel 循环，由 `receive_data()` 自己泵 libusb 事件。
 
 ## 无硬件 Demo
 
@@ -90,4 +108,7 @@ python tools/dsview-cli/tests/test_cli_demo.py -v
 
 ## 验证边界
 
-当前提供的是 CLI 构建与 Demo 验证路径。真实 DSLogic 的 USB 连接、采样率、通道映射和实际波形仍需用目标硬件验证；Demo 输出不能代替 FPGA SPI→I²S 或 SoC SPI + Smart I/O 的实机验收。
+当前提供的是 CLI 构建与 Demo 验证路径，以及真实 DSLogic U2Pro16 的采集路径（Windows +
+MSYS2 UCRT64 构建，实测 50 MS/s × 4 通道连续采集 1 秒无丢帧）。
+真实波形的解读（SPI mode-0、48-bit PCM 帧、I²S 时隙）仍需结合目标硬件确认。
+Demo 输出不能代替 FPGA SPI→I²S 或 SoC SPI + Smart I/O 的实机验收。
